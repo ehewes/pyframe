@@ -37,7 +37,8 @@ def _construct(spec: str, kwargs: dict) -> Backend:
     if spec == "aws":
         from .aws import RekognitionBackend
 
-        return RekognitionBackend(region=kwargs.get("region", "us-east-1"))
+        options = {"_queued": True} if kwargs.get("_queued") else {}
+        return RekognitionBackend(region=kwargs.get("region", "us-east-1"), **options)
     if spec == "openai":
         from .openai import OpenAIBackend
 
@@ -61,7 +62,7 @@ def load_backend(spec, *, cache: bool = True, **kwargs) -> Backend:
         spec = "local"
 
     # Scope the OpenAI client to the scanner so new scans pick up credential changes.
-    if not cache or spec == "openai":
+    if not cache or spec == "openai" or kwargs.get("_queued"):
         return _construct(spec, kwargs)
 
     # Key on exactly the inputs that change the constructed backend: load_backend only

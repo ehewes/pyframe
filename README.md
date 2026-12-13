@@ -112,6 +112,35 @@ Exit code: `0` clean, `1` NSFW (per `--fail-on`), `2` bad input, `3` backend not
 | `--use-merged` / `--frames-per-batch` | off / `2` | merge frames into a grid before classifying |
 | `--json` / `--fail-on` | off / `nsfw` | output format / exit-code policy |
 
+## Persistent moderation queue
+
+Use a local SQLite queue to process a backlog of images, GIFs, and videos. Each queue has one backend and fixed scan options. One worker scans files in submission order and reuses its scanner and model. Producers can add paths while the worker runs.
+
+```bash
+pyframe queue --db jobs.sqlite init --backend local
+pyframe queue --db jobs.sqlite add clip.mp4 photo.jpg
+pyframe queue --db jobs.sqlite add --paths-from files.txt
+pyframe queue --db jobs.sqlite run
+pyframe queue --db jobs.sqlite status
+```
+
+Write one path per line in a manifest. Relative paths are resolved from the producer's working directory. `add` prints job IDs. Run `status JOB_ID` to retrieve a job's state and result or error as JSON. `retry JOB_ID` submits a failed job again with a new ID. Use `run --watch` to keep the worker running after the queue empties.
+
+```python
+from pyframe import ModerationQueue
+
+queue = ModerationQueue.create("jobs.sqlite", backend="local", max_frames=10)
+job_id = queue.add("clip.mp4")
+queue.run()
+print(queue.status(job_id))
+```
+
+Use `ModerationQueue("jobs.sqlite")` to reopen the queue. Keep input files in place until the worker finishes. It checks file metadata at submission and before and after processing. The queue holds file paths and results on disk and streams a frame or grid batch from the active file. The scan retains that file's timeline metadata in memory.
+
+Configure `--per-minute` and `--per-day` at `init` or use the corresponding Python keyword arguments. OpenAI defaults to 250 attempts per minute and 5,000 per rolling 24 hours. Local and AWS start with one inference in flight and no numeric caps. A limit of `0` disables that limit. Frames, merged grids, and retries consume slots for the configured backend. OpenAI can also throttle on token limits or other traffic sharing the project's quota. [OpenAI limits](https://developers.openai.com/api/docs/models/omni-moderation-latest#rate-limits) · [AWS quotas](https://docs.aws.amazon.com/rekognition/latest/dg/limits.html)
+
+The worker honors provider cooldowns and records attempts before submission. A restarted worker resumes the pending backlog and reprocesses any interrupted file. A file with an invalid input or a failed frame is recorded as failed. Exhausted transient retries or credentials that need attention stop the worker with unfinished jobs still queued. Restart `run` after resolving the issue.
+
 ## How it works
 
 - `Pipe` - facade you construct (mirrors the old main.py flow)

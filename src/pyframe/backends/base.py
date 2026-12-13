@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 from collections.abc import Iterable
 
+from ..errors import QueuePausedError, _QueueJobError
 from ..media import Frame
 from ..results import Label, Verdict
 
@@ -13,6 +14,12 @@ class Backend(abc.ABC):
     default_min_confidence: float = 0.8
     # Keep the historical threshold for callers that classify directly outside a scanner.
     _default_direct_min_confidence: float = 0.8
+    _attempt = None
+
+    def _invoke(self, operation, /, *args, **kwargs):
+        if self._attempt is None:
+            return operation(*args, **kwargs)
+        return self._attempt(self.name, operation, *args, **kwargs)
 
     @abc.abstractmethod
     def _score(self, image) -> tuple[float, list[Label], object]:
@@ -31,7 +38,11 @@ class Backend(abc.ABC):
     ) -> Verdict:
         try:
             score, labels, raw = self._score(image)
+        except (QueuePausedError, _QueueJobError):
+            raise
         except Exception as exc:
+            if self._attempt is not None:
+                raise _QueueJobError(f"{self.name} could not score frame or grid {index}.") from exc
             return Verdict(
                 score=0.0,
                 is_nsfw=False,

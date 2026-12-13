@@ -35,7 +35,8 @@ class OpenAIBackend(Backend):
             raise ValueError("The encoded image exceeds OpenAI's 20 MB moderation limit.")
         encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
 
-        response = self._client.moderations.create(
+        response = self._invoke(
+            self._client.moderations.create,
             model="omni-moderation-latest",
             input=[{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}],
         ).to_dict()
