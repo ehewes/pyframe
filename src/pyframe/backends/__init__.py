@@ -38,8 +38,12 @@ def _construct(spec: str, kwargs: dict) -> Backend:
         from .aws import RekognitionBackend
 
         return RekognitionBackend(region=kwargs.get("region", "us-east-1"))
+    if spec == "openai":
+        from .openai import OpenAIBackend
 
-    raise ValueError(f"Unknown backend: {spec!r}. Use 'local', 'aws', or 'local:<model-id>'.")
+        return OpenAIBackend()
+
+    raise ValueError(f"Unknown backend: {spec!r}. Use 'local', 'aws', 'openai', or 'local:<model-id>'.")
 
 
 def load_backend(spec, *, cache: bool = True, **kwargs) -> Backend:
@@ -56,7 +60,8 @@ def load_backend(spec, *, cache: bool = True, **kwargs) -> Backend:
         kwargs.setdefault("model", spec.split(":", 1)[1])
         spec = "local"
 
-    if not cache:
+    # Scope the OpenAI client to the scanner so new scans pick up credential changes.
+    if not cache or spec == "openai":
         return _construct(spec, kwargs)
 
     # Key on exactly the inputs that change the constructed backend: load_backend only

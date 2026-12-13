@@ -76,7 +76,7 @@ A clean image scanned with the local backend:
 | `frames_total` | int | Total frames decoded from the media (1 for an image). |
 | `frames_screened` | int | Frames the cheap soft-screen looked at. `0` in single-pass. |
 | `frames_classified` | int | Frames/grids the precise backend classified. In a cascade this equals the number of precise (e.g. AWS) calls made. |
-| `cost_usd` | float | Estimated total cost: precise calls plus screen calls, each times that backend's per-image price. `0.0` for local-only. |
+| `cost_usd` | float | Estimated total cost based on each backend's per-image price. Local and OpenAI scans contribute `0.0`. |
 | `prescreen_used` | bool | Whether the two-pass cascade was enabled. |
 | `escalated` | bool \| null | Cascade only: `true` if it escalated to the precise backend, `false` if it short-circuited clean. `null` for single-pass and images. |
 | `windows` | int | Cascade only: how many distinct flagged time-regions the soft-screen found. `0` otherwise. Informational; it does not drive cost. |
@@ -90,17 +90,17 @@ Each entry in `frames` (and `worst_frame`) is one classified frame:
 |-------|------|---------|
 | `score` | float | NSFW score 0..1 for this frame, rounded to 4 dp. |
 | `is_nsfw` | bool | `true` if `score` met the active threshold (`min_confidence`). |
-| `backend` | string | Which backend scored it: `"local"` or `"aws"`. |
+| `backend` | string | Backend that scored the frame. Built-in options are `"local"`, `"aws"`, and `"openai"`. |
 | `frame_index` | int | Index of the frame in the decoded sequence. `-1` or a batch index for a merged grid. |
 | `timestamp` | float | Seconds into the clip, rounded to 3 dp. `0.0` for images. |
-| `labels` | array | Raw [labels](#label-object) the backend returned. |
+| `labels` | array | Moderation [labels](#label-object) and their scores. For OpenAI, only categories applicable to images are included. |
 | `error` | string | Present only if the backend errored on this frame (then `score` is `0` and `is_nsfw` is `false`). |
 
 ## Label object
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `name` | string | Backend label. Local models use their own set (e.g. `sfw`/`nsfw`); AWS uses moderation names (e.g. `Explicit Nudity`). |
+| `name` | string | Backend label, e.g. `nsfw` for local, `Explicit Nudity` for AWS, and `violence/graphic` for OpenAI. |
 | `confidence` | float | The backend's confidence for that label, 0..1 (full precision). |
 | `taxonomy` | string | Optional parent category. AWS only (its `ParentName`); absent for local backends. |
 
@@ -111,7 +111,7 @@ boolean version; `verdict` adds an "uncertain" band:
 
 | Value | Condition |
 |-------|-----------|
-| `nsfw` | `max_score >= min_confidence` (threshold default: 0.5 local, 0.8 aws) |
+| `nsfw` | `max_score >= min_confidence` (defaults to 0.5 for local and OpenAI, 0.8 for AWS) |
 | `uncertain` | `uncertain_threshold <= max_score < min_confidence` (default `uncertain_threshold` 0.3) |
 | `clean` | `max_score < uncertain_threshold` |
 | `error` | every classified frame failed to score (CLI exit `4`) |
@@ -142,7 +142,7 @@ exit code encodes the outcome so it slots into shell gates:
 |------|---------|
 | `0` | clean |
 | `1` | NSFW (subject to `--fail-on`) |
-| `2` | bad input (unsupported type, decode error, missing file, unknown `--backend`, out-of-range option) |
+| `2` | bad input or configuration (unsupported type, decode error, missing file, unknown `--backend`, out-of-range option, missing `OPENAI_API_KEY`) |
 | `3` | backend not installed (missing optional extra) |
 | `4` | could not classify: every frame failed to score (`verdict` is `error`) |
 

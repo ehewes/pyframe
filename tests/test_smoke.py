@@ -10,6 +10,7 @@ def test_base_import_has_no_heavy_deps():
     # The light base install must import without the optional backends present.
     assert "torch" not in sys.modules
     assert "boto3" not in sys.modules
+    assert "openai" not in sys.modules
 
 
 def test_public_api_surface():

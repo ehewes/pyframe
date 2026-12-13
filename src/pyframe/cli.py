@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("paths", nargs="+", help="file(s) to moderate")
     parser.add_argument("--version", action="version", version=f"pyframe {__version__}")
-    parser.add_argument("--backend", default="auto", help="auto, local, aws, or local:<model-id>")
+    parser.add_argument("--backend", default="auto", help="auto, local, aws, openai, or local:<model-id>")
     parser.add_argument("--model", default=None, help="HuggingFace model id (local backend)")
     parser.add_argument("--region", default="us-east-1", help="AWS region (aws backend)")
     parser.add_argument("--max-frames", type=int, default=10)
@@ -61,7 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frames-per-batch", type=int, default=2)
     parser.add_argument("--prescreen", action="store_true", help="enable the two-stage cascade")
     parser.add_argument("--escalate-threshold", type=float, default=0.15, help="cascade gate (low = recall-safe)")
-    parser.add_argument("--max-escalations", type=int, default=2, help="max precise (AWS) calls per file (>= 1)")
+    parser.add_argument(
+        "--max-escalations", type=int, default=2, help="max calls to the second-stage backend per file (>= 1)"
+    )
     parser.add_argument("--screen-fps", type=float, default=2.0, help="soft-screen sample rate")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--fail-on", choices=("nsfw", "uncertain", "never"), default="nsfw")

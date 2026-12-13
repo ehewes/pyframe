@@ -80,6 +80,10 @@ def __getattr__(name):
         from .backends.aws import RekognitionBackend
 
         return RekognitionBackend
+    if name == "OpenAIBackend":
+        from .backends.openai import OpenAIBackend
+
+        return OpenAIBackend
     if name == "video_to_gif":
         from .video import video_to_gif
 
