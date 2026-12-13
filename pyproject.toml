@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyframe-gif-video-image-moderation"
-version = "0.5.0"
+version = "0.6.0"
 description = "NSFW moderation for GIFs, videos, and images via HuggingFace, AWS Rekognition, or OpenAI."
 readme = "README.md"
 requires-python = ">=3.10"
