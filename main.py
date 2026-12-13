@@ -3,7 +3,7 @@ import sys
 from pyframe import Pipe
 
 if __name__ == "__main__":
-    path = sys.argv[1] if len(sys.argv) > 1 else "media/HCBHD36W0AI3Hz4.jpeg"
+    path = sys.argv[1] if len(sys.argv) > 1 else "media/old-flow-diagram.jpeg"
 
     # Local HuggingFace backend (free, bring your own model with model="...")
     result = Pipe(path, backend="local", max_frames=10).run()

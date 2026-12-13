@@ -39,11 +39,11 @@ Per-core throughput is the unit that transfers between machines, not a box total
 
 ## Memory
 
-~0.5 GB resident per worker (model weights + buffers). Decoding adds only the sample, not
-the clip: frames are selected against per-frame metadata first, and pixels are fetched in
-a second pass for the selected frames alone. Peak decode memory is therefore bounded by
-`max_frames` (or by `frames_per_batch * max_escalations` on an escalation), not by the
-length of the media.
+The reference worker used about 0.5 GB for model weights and buffers. PyFrame selects frames from timeline metadata, then fetches their pixels in a second pass.
+
+- Direct scans can hold up to `max_frames` selected frames, or `frames_per_batch * max_escalations` frames during review.
+- A [queue worker](queue.md) streams selected pixels one frame or grid batch at a time and reuses its model across files. Queued paths stay in SQLite.
+- Both modes stream the local prescreen. Timeline metadata and sample scores still grow with the active clip's length. At 2 samples per second, a 10-minute video takes roughly 1,200 local inferences even if it needs zero hosted requests.
 
 Measured on a 900 frame 640x480 clip, `max_frames=10`, backend stubbed:
 

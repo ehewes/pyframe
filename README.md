@@ -1,8 +1,12 @@
 # PyFrame
 
-NSFW moderation for GIFs, videos, and images with local HuggingFace models, AWS Rekognition, or OpenAI.
+PyFrame is a Python library and command-line tool for NSFW moderation of GIFs, videos, and still images. Run a Hugging Face model locally or use OpenAI or AWS Rekognition.
 
-PyFrame uses **temporal segmentation** to avoid moderating every frame: it splits an animation into equal time buckets and extracts the most significant frame from each, capturing diverse scene coverage at a fraction of the cost. It also offers an optional **two-stage cascade** (`--prescreen`): a free local model soft-screens densely, and only the flagged time windows get escalated to the precise (e.g. AWS) backend. See the [pipeline diagram](#pipeline) for a visual of the approach.
+PyFrame uses **temporal segmentation** to avoid moderating every frame. By default, it samples across the clip and uses motion to select up to 10 representative frames. You can score them individually or merge them into grids to reduce the number of requests. [See the pipeline diagram](#pipeline).
+
+For GIFs and videos, the optional **two-stage cascade** (`--prescreen`) checks samples locally at about two frames per second. If a sample crosses the review threshold, PyFrame sends the highest-scoring frames in up to two JPEG grids to OpenAI or AWS Rekognition for a final verdict. Still images go directly to the selected backend.
+
+For large batches, the optional [SQLite queue](#persistent-moderation-queue) stores file paths and results on disk. One worker reuses the model, streams a frame or grid at a time, and paces requests across retries and restarts.
 
 <div align="center">
 
@@ -15,168 +19,202 @@ PyFrame uses **temporal segmentation** to avoid moderating every frame: it split
 
 </div>
 
-## Install
+## Quickstart
+
+### Install
+
+**Start locally.** With Python 3.10 or newer, install the local backend and scan a file. The model downloads on first use. Your media stays on your machine and you can scan without an API key.
 
 ```bash
-pip install "pyframe-gif-video-image-moderation[local]"    # free local HuggingFace backend
-pip install "pyframe-gif-video-image-moderation[aws]"      # AWS Rekognition backend
-pip install "pyframe-gif-video-image-moderation[openai]"   # free OpenAI moderation API
-pip install "pyframe-gif-video-image-moderation[all]"      # all backends and video conversion
+python -m pip install "pyframe-gif-video-image-moderation[local]"
+pyframe clip.gif --backend local
 ```
-
-Or with [uv](https://docs.astral.sh/uv/):
-
-```bash
-uv add "pyframe-gif-video-image-moderation[local]"
-# or, ad-hoc:  uv pip install "pyframe-gif-video-image-moderation[local]"
-```
-
-The base install includes `opencv-python-headless`, `numpy`, and `Pillow`. Backend SDKs, local models, and video conversion are optional extras.
-
-## Python API
-
-`Pipe` is the high-level facade: build it, call `run()`.
 
 ```python
 from pyframe import Pipe
 
 result = Pipe("clip.gif", backend="local").run()
-
-print(result.verdict)   # clean
-print(result.is_nsfw)   # False
+print(result.verdict, result.max_score)
 ```
 
-Swap the backend, or turn on the two-pass cascade:
+With the local dependencies installed, `pyframe clip.gif` also uses the local model. The default `auto` setting prefers local, then AWS if only boto3 is available. It scores up to 10 samples per clip in a single pass. OpenAI requires explicit selection.
 
-```python
-Pipe("clip.gif", backend="aws").run()                  # AWS Rekognition
-Pipe("clip.gif", backend="openai").run()               # OpenAI moderation
-Pipe("clip.gif", backend="aws", prescreen=True).run()  # local screens, AWS confirms
+### Recommended next step · Local screening with OpenAI review
+
+For GIFs and videos, add OpenAI review to limit uploads and avoid per-image moderation fees. PyFrame screens samples locally. If a sample triggers review, it sends up to two JPEG grids to OpenAI. Clips that pass the local screen stay on your machine.
+
+For OpenAI and queue support, install from the repository. If you already have a checkout, run just the last command from its root.
+
+```bash
+git clone https://github.com/ehewes/pyframe.git
+cd pyframe
+python -m pip install -e ".[local,openai]"
 ```
 
-Scan raw bytes (e.g. a download) with **no disk touched** at all:
+Set `OPENAI_API_KEY` in the environment of the process running the scan or queue worker.
 
-```python
-from pyframe import scan_bytes
-
-result = scan_bytes(gif_bytes, backend="local")  # GIF/image decoded in memory
+```bash
+pyframe clip.gif --backend openai --prescreen
 ```
 
-### Tuning the two-pass
-
-Every knob is a `Pipe` param with a sensible default:
+In Python, use the same options on `Pipe`.
 
 ```python
-Pipe(
+from pyframe import Pipe
+
+result = Pipe("clip.gif", backend="openai", prescreen=True).run()
+print(result.verdict, result.frames_screened, result.frames_classified)
+```
+
+**Still images go directly to the selected backend**, even with `--prescreen`. Use `--backend local` to keep every image on your machine.
+
+## Choose a backend
+
+Use the extras in the table in place of `[local,openai]` in the install command. Use `[all]` for all three backends and video conversion.
+
+| Goal | Install extras | Command |
+|---|---|---|
+| Keep media local | `[local]` | `pyframe clip.gif --backend local` |
+| Minimize hosted requests for clips | `[local,openai]` | `pyframe clip.gif --backend openai --prescreen` |
+| Review every selected sample with OpenAI | `[openai]` | `pyframe clip.gif --backend openai` |
+| Use Rekognition labels after local screening | `[local,aws]` | `pyframe clip.gif --backend aws --prescreen` |
+| Review a still with Rekognition | `[aws]` | `pyframe photo.jpg --backend aws --region us-east-1` |
+
+Choose **AWS Rekognition** if you already use AWS or need Rekognition's moderation labels and parent categories. Configure credentials with `aws configure` or the worker's AWS role. In Python, set `backend="aws", prescreen=True`. Each scan uses one final backend.
+
+A local NSFW model can miss content that a hosted provider would flag, including categories outside the model's training. For broader category coverage, omit `--prescreen` so the provider sees every selected sample. [How sampling and review work](#how-it-works)
+
+## Persistent moderation queue
+
+Use a queue for large batches. **New queues default to local processing** with one worker. Install the repository version with `[local]` for queue support. From a checkout, run `python -m pip install -e ".[local]"`.
+
+```bash
+pyframe queue --db jobs.sqlite init
+pyframe queue --db jobs.sqlite add clip.mp4 animation.gif
+pyframe queue --db jobs.sqlite run
+pyframe queue --db jobs.sqlite status
+pyframe queue --db jobs.sqlite status 1
+```
+
+`add` prints a job ID per file. Use one of those IDs in the last command. Check for `state: completed` and read `result.verdict`. A completed scan can be `clean`, `uncertain`, or `nsfw`.
+
+For **local screening with OpenAI review**, create a separate queue. The worker automatically limits OpenAI requests to **250 attempts per minute and 5,000 per rolling 24 hours**, including retries. Direct CLI and `Pipe` scans bypass these limits.
+
+```bash
+pyframe queue --db review.sqlite init --backend openai --prescreen
+pyframe queue --db review.sqlite add clip.mp4 animation.gif
+pyframe queue --db review.sqlite run
+```
+
+The worker reuses its model and processes files in submission order. Keep files in place until processing finishes. See the [queue guide](https://github.com/ehewes/pyframe/blob/main/docs/queue.md) for manifests, continuous processing, custom limits, and recovery.
+
+## Python API
+
+Create a local queue once and reopen it with `ModerationQueue("clips.sqlite")` in other processes.
+
+```python
+from pyframe import ModerationQueue
+
+queue = ModerationQueue.create("clips.sqlite")
+job_id = queue.add("clip.mp4")
+queue.run()
+job = queue.status(job_id)
+print(job["result"]["verdict"] if job["state"] == "completed" else job["error"])
+```
+
+For OpenAI review, use `ModerationQueue.create("review.sqlite", backend="openai", prescreen=True)` when creating a new queue.
+
+For direct scans, `Pipe` takes a file path. `scan_bytes` accepts a GIF or still image already in memory.
+
+```python
+from pathlib import Path
+from pyframe import Pipe, scan_bytes
+
+result = Pipe("clip.gif", backend="local").run()
+gif_bytes = Path("clip.gif").read_bytes()
+result = scan_bytes(gif_bytes, backend="local")
+```
+
+### Tuning the two-pass scan
+
+These are the starting values for local screening followed by OpenAI. They also work as keyword arguments to `ModerationQueue.create`.
+
+```python
+from pyframe import Pipe
+
+result = Pipe(
     "clip.gif",
-    backend="aws",            # precise backend used on escalation
-    prescreen=True,           # two-pass cascade on
-    escalate_threshold=0.15,  # escalate on the faintest local signal (lower = more recall, more cost)
-    max_escalations=2,        # hard cap on AWS calls per file
-    frames_per_batch=2,       # frames merged into each grid sent to AWS
-    screen_fps=2.0,           # soft-screen sample rate
-    min_confidence=0.5,       # NSFW threshold (defaults to the backend's recall-safe value)
+    backend="openai",
+    prescreen=True,
+    screen_fps=2.0,            # target local samples per second
+    escalate_threshold=0.15,   # local score that triggers review
+    frames_per_batch=2,        # frames per JPEG grid
+    max_escalations=2,         # maximum grids per clip
+    min_confidence=0.5,        # final OpenAI threshold
 ).run()
 ```
 
 ## CLI
 
-The same pipeline as a command, no script to edit:
-
 ```bash
-pyframe clip.gif                                   # auto backend, prints a verdict
-pyframe clip.gif --backend local                   # free local model
-pyframe clip.gif --backend aws --region us-east-1   # AWS Rekognition
-pyframe clip.gif --backend openai                  # uses OPENAI_API_KEY
-pyframe clip.gif --prescreen --backend aws         # local screens, AWS confirms
-pyframe clip.gif --prescreen --backend openai      # local screens, OpenAI confirms
-pyframe a.gif b.gif c.png --json                    # batch, machine-readable
+pyframe clip.gif
+pyframe clip.gif --backend openai --prescreen --json
+pyframe a.gif b.gif c.png --backend local --fail-on uncertain
+python -m pyframe clip.gif --backend aws --prescreen
 ```
 
-Exit code: `0` clean, `1` NSFW (per `--fail-on`), `2` bad input, `3` backend not installed, `4` could not classify, so it drops straight into a shell gate: `pyframe upload.gif || reject`. A broken backend exits `4` rather than `0` — if nothing scored, nothing was cleared. Equivalent module form: `python -m pyframe clip.gif`.
+Direct scans exit with `0` for clean or uncertain by default, `1` for NSFW, `2` for bad input or configuration, `3` for a missing backend, and `4` if every classification failed. Check per-frame errors for partial failures. [Output and exit codes](https://github.com/ehewes/pyframe/blob/main/docs/output.md)
 
 ### Options
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--backend` | `auto` | `local`, `aws`, `openai`, or `local:<model-id>`. Select `openai` explicitly. |
-| `--model` | model default | HuggingFace model id (local backend) |
-| `--region` | `us-east-1` | AWS region (aws backend) |
-| `--max-frames` | `10` | frames to extract from a GIF/video (must be ≥ 1) |
-| `--min-confidence` | backend default | NSFW threshold (0-1), `0.5` for local and OpenAI, `0.8` for AWS |
-| `--sampler` | `motion` | `motion` (bucketing) or `dense` (uniform) |
-| `--prescreen` | off | enable the two-stage cascade |
-| `--escalate-threshold` | `0.15` | cascade gate (low = recall-safe) |
-| `--max-escalations` | `2` | hard cap on calls to the second-stage backend per file (must be ≥ 1) |
-| `--screen-fps` | `2.0` | soft-screen sample rate |
-| `--use-merged` / `--frames-per-batch` | off / `2` | merge frames into a grid before classifying |
-| `--json` / `--fail-on` | off / `nsfw` | output format / exit-code policy |
-
-## Persistent moderation queue
-
-Use a local SQLite queue to process a backlog of images, GIFs, and videos. Each queue has one backend and fixed scan options. One worker scans files in submission order and reuses its scanner and model. Producers can add paths while the worker runs.
-
-```bash
-pyframe queue --db jobs.sqlite init --backend local
-pyframe queue --db jobs.sqlite add clip.mp4 photo.jpg
-pyframe queue --db jobs.sqlite add --paths-from files.txt
-pyframe queue --db jobs.sqlite run
-pyframe queue --db jobs.sqlite status
-```
-
-Write one path per line in a manifest. Relative paths are resolved from the producer's working directory. `add` prints job IDs. Run `status JOB_ID` to retrieve a job's state and result or error as JSON. `retry JOB_ID` submits a failed job again with a new ID. Use `run --watch` to keep the worker running after the queue empties.
-
-```python
-from pyframe import ModerationQueue
-
-queue = ModerationQueue.create("jobs.sqlite", backend="local", max_frames=10)
-job_id = queue.add("clip.mp4")
-queue.run()
-print(queue.status(job_id))
-```
-
-Use `ModerationQueue("jobs.sqlite")` to reopen the queue. Keep input files in place until the worker finishes. It checks file metadata at submission and before and after processing. The queue holds file paths and results on disk and streams a frame or grid batch from the active file. The scan retains that file's timeline metadata in memory.
-
-Configure `--per-minute` and `--per-day` at `init` or use the corresponding Python keyword arguments. OpenAI defaults to 250 attempts per minute and 5,000 per rolling 24 hours. Local and AWS start with one inference in flight and no numeric caps. A limit of `0` disables that limit. Frames, merged grids, and retries consume slots for the configured backend. OpenAI can also throttle on token limits or other traffic sharing the project's quota. [OpenAI limits](https://developers.openai.com/api/docs/models/omni-moderation-latest#rate-limits) · [AWS quotas](https://docs.aws.amazon.com/rekognition/latest/dg/limits.html)
-
-The worker honors provider cooldowns and records attempts before submission. A restarted worker resumes the pending backlog and reprocesses any interrupted file. A file with an invalid input or a failed frame is recorded as failed. Exhausted transient retries or credentials that need attention stop the worker with unfinished jobs still queued. Restart `run` after resolving the issue.
+| `--backend` | `auto` for scans, `local` for queues | Choose `local`, `aws`, `openai`, or `local:<model-id>` |
+| `--model` | `AdamCodd/vit-base-nsfw-detector` | Hugging Face model for the local backend |
+| `--region` | `us-east-1` | AWS region |
+| `--max-frames` | `10` | Maximum samples in a single-pass GIF or video scan |
+| `--min-confidence` | `0.5` local/OpenAI, `0.8` AWS | Final NSFW threshold, from 0 to 1 |
+| `--sampler` | `motion` | Single-pass sampling strategy, `motion` or `dense` |
+| `--prescreen` | off | Screen GIFs and videos locally before review |
+| `--escalate-threshold` | `0.15` | Local score that triggers review |
+| `--max-escalations` | `2` | Maximum grids per prescreened clip, excluding retries |
+| `--screen-fps` | `2.0` | Target sample rate for local screening and time-based sampling |
+| `--use-merged` | off | Combine samples into grids in single-pass mode |
+| `--frames-per-batch` | `2` | Maximum frames per grid in either mode |
+| `--json` / `--fail-on` | off / `nsfw` | Direct scan output and exit policy |
 
 ## How it works
 
-- `Pipe` - facade you construct (mirrors the old main.py flow)
-  - `Scanner` - engine: single-pass, or the two-stage cascade
-    - `Backend` - local (HuggingFace), aws (Rekognition), or openai (Omni Moderation), normalized results
-    - `Sampler` - motion bucketing, dense uniform, or suspicion
+**Single pass.** PyFrame reads timestamps and motion scores, then selects frames across the timeline using time and motion. It decodes the selected pixels for classification. A still image gets one classification. [Decode and memory measurements](https://github.com/ehewes/pyframe/blob/main/docs/performance.md#memory)
 
-**Single-pass** (default): extract `max_frames` via motion bucketing, then classify each with one backend.
+**Local screening.** With `--prescreen`, PyFrame samples GIFs and videos at about 2 frames per second. A 60-second clip can therefore require about 120 local inferences even with `--max-frames 10`. If every sample scores below `0.15`, the local scores determine the result. Otherwise PyFrame ranks flagged frames by score and sends up to two grids of two frames each for the final verdict. If only one frame triggers review, another frame can fill the first grid.
 
-Decoding is split in two so memory tracks the sample rather than the clip: one pass reads the whole timeline as per-frame metadata (index, timestamp, motion), sampling picks from that, and a second pass fetches pixels for the selected frames only. A 900-frame 640x480 video scans in ~12 MB of frame memory instead of ~444 MB, so long videos are bounded rather than fatal. See [performance](docs/performance.md#memory) for the measurements and what the second pass costs.
-
-**Cascade** (`--prescreen`): a free local model densely soft-screens the whole clip; if any frame scores above `--escalate-threshold` (a deliberately *low* recall gate), the most-suspicious frames are merged into grids and sent to the precise backend, capped at `--max-escalations` calls per file (default 2) so a heavily-flagged clip can never cost more than a single-pass scan. Clean media short-circuits to ~$0 and never hits the expensive backend. Because the soft-screen looks at *content* (not motion), it won't discard a unique suspicious frame the way motion bucketing can, and it fails *open*: a decode/inference error escalates rather than silently clearing.
+Increasing `--screen-fps` helps catch brief events and increases local work. Lowering `--escalate-threshold` sends more clips for review. Test both on labeled examples from your workload before adjusting the final decision threshold.
 
 ## Cost
 
-AWS Rekognition bills ~$1.00 / 1,000 images. A 150-frame GIF costs $0.15 to moderate every frame; PyFrame's 10-bucket extraction drops that to ~$0.01 (a ~93% reduction). With `--prescreen`, clean clips cost $0 (local only) and flagged clips incur at most `--max-escalations` AWS calls (default 2), so the cascade never costs more than a single-pass scan.
+| Backend | What leaves the machine | Estimated moderation charge |
+|---|---|---|
+| Local | No media | $0 |
+| OpenAI | One JPEG per still, selected frame, or grid, up to 20 MB | $0 |
+| AWS Rekognition | One JPEG per still, selected frame, or grid, up to 5 MB | $0.001 per classification |
 
-Set `OPENAI_API_KEY` and select the `openai` backend to use `omni-moderation-latest`. The API is free and subject to account rate limits. [OpenAI model documentation](https://developers.openai.com/api/docs/models/omni-moderation-latest#rate-limits)
+OpenAI uses `omni-moderation-latest`. PyFrame compares the highest score across categories applicable to images with `min_confidence`. The Python verdict retains the provider's scores and flags in `Verdict.raw`. [OpenAI moderation guide](https://developers.openai.com/api/docs/guides/moderation) · [Rate limits](https://developers.openai.com/api/docs/models/omni-moderation-latest#rate-limits)
 
-PyFrame uploads still images, sampled GIF and video frames, or merged grids as JPEGs of up to 20 MB each. It compares the highest applicable image-category score to `min_confidence` and keeps the original response in `Verdict.raw`. See the supported image categories and child-safety restrictions in the [OpenAI moderation guide](https://developers.openai.com/api/docs/guides/moderation).
-
-> Tune the cascade on labeled data before relying on it: the local gate's recall bounds the system's recall. Keep `--escalate-threshold` low (catch anything *potentially* NSFW) and sample densely enough (`--screen-fps`) that brief events don't fall between samples.
+For a clip with 10 individually scored frames, PyFrame estimates $0.010 on AWS. With the default prescreen settings this becomes $0, $0.001, or $0.002 depending on the number of grids. Estimates exclude retries and local compute. Actual charges depend on region and usage. [AWS pricing](https://aws.amazon.com/rekognition/pricing/) · [Image limits](https://docs.aws.amazon.com/rekognition/latest/dg/limits.html)
 
 ## Pipeline
 
-A 150-frame GIF flows through temporal segmentation down to a handful of extracted frames, optionally merged into grids, then sent to the backend:
+The default path uses temporal segmentation to select up to 10 frames from the example 150-frame GIF. With `--prescreen`, PyFrame samples the original timeline locally, ranks flagged frames, and groups them into grids for review. Each scan uses one final backend. The optional SQLite queue works with all three.
 
-![PyFrame pipeline: GIF frames to temporal buckets to extracted frames to merged grids to AWS Rekognition](https://raw.githubusercontent.com/ehewes/pyframe/main/media/HCBHD36W0AI3Hz4.jpeg)
-
-A short, annotated **live** version of this diagram is at **[eden.report/docs](https://www.eden.report/docs)**.
+![PyFrame flow diagram showing the optional SQLite queue, temporal sampling, local prescreening, and verdicts from a choice of local, OpenAI, or AWS Rekognition](media/flow-diagram.png)
 
 ## Documentation
 
-The documentation home is **[eden.report/docs](https://www.eden.report/docs)**: the fullest guides plus a short annotated live diagram of the pipeline.
-
-Reference docs also live in [`docs/`](https://github.com/ehewes/pyframe/tree/main/docs); start with the [output reference](https://github.com/ehewes/pyframe/blob/main/docs/output.md) for the complete JSON / `ScanResult` schema.
+- [Queue setup, limits, and recovery](https://github.com/ehewes/pyframe/blob/main/docs/queue.md)
+- [JSON and Python output reference](https://github.com/ehewes/pyframe/blob/main/docs/output.md)
+- [Performance and memory](https://github.com/ehewes/pyframe/blob/main/docs/performance.md)
+- [Interactive pipeline diagram](https://www.eden.report/docs)
 
 ## Citation
 
@@ -184,7 +222,6 @@ PyFrame's temporal sampling design is informed by the temporal action segmentati
 
 ## Notes
 
-- The `aws` backend needs credentials: install with `pip install "pyframe-gif-video-image-moderation[aws]"`, then run `aws configure` (or set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_DEFAULT_REGION`).
 - `[video]` (video to GIF) needs `moviepy`, which requires a system **ffmpeg** (`brew install ffmpeg`).
 - HuggingFace **model weights** have their own licenses, separate from this package's MIT license.
 
