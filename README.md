@@ -26,7 +26,7 @@ For large batches, the optional [SQLite queue](#persistent-moderation-queue) sto
 **Start locally.** With Python 3.10 or newer, install the local backend and scan a file. The model downloads on first use. Your media stays on your machine and you can scan without an API key.
 
 ```bash
-python -m pip install "pyframe-gif-video-image-moderation[local]"
+python -m pip install --upgrade "pyframe-gif-video-image-moderation[local]"
 pyframe clip.gif --backend local
 ```
 
@@ -43,12 +43,10 @@ With the local dependencies installed, `pyframe clip.gif` also uses the local mo
 
 For GIFs and videos, add OpenAI review to limit uploads and avoid per-image moderation fees. PyFrame screens samples locally. If a sample triggers review, it sends up to two JPEG grids to OpenAI. Clips that pass the local screen stay on your machine.
 
-For OpenAI and queue support, install from the repository. If you already have a checkout, run just the last command from its root.
+Install both the local model dependencies and the OpenAI SDK from PyPI.
 
 ```bash
-git clone https://github.com/ehewes/pyframe.git
-cd pyframe
-python -m pip install -e ".[local,openai]"
+python -m pip install --upgrade "pyframe-gif-video-image-moderation[local,openai]"
 ```
 
 Set `OPENAI_API_KEY` in the environment of the process running the scan or queue worker.
@@ -86,7 +84,7 @@ A local NSFW model can miss content that a hosted provider would flag, including
 
 ## Persistent moderation queue
 
-Use a queue for large batches. **New queues default to local processing** with one worker. Install the repository version with `[local]` for queue support. From a checkout, run `python -m pip install -e ".[local]"`.
+Use a queue for large batches. **New queues default to local processing** with one worker. The queue is included in PyFrame 0.6.0 and later. The [local install](#install) is enough to get started.
 
 ```bash
 pyframe queue --db jobs.sqlite init
@@ -207,7 +205,7 @@ For a clip with 10 individually scored frames, PyFrame estimates $0.010 on AWS. 
 
 The default path uses temporal segmentation to select up to 10 frames from the example 150-frame GIF. With `--prescreen`, PyFrame samples the original timeline locally, ranks flagged frames, and groups them into grids for review. Each scan uses one final backend. The optional SQLite queue works with all three.
 
-![PyFrame flow diagram showing the optional SQLite queue, temporal sampling, local prescreening, and verdicts from a choice of local, OpenAI, or AWS Rekognition](media/flow-diagram.png)
+![PyFrame flow diagram showing the optional SQLite queue, temporal sampling, local prescreening, and verdicts from a choice of local, OpenAI, or AWS Rekognition](https://raw.githubusercontent.com/ehewes/pyframe/main/media/flow-diagram.png)
 
 ## Documentation
 

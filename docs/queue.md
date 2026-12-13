@@ -4,10 +4,10 @@ Use a SQLite queue when files arrive faster than one worker can process them, or
 
 ## Start a local queue
 
-Queues use the local model by default. Install the repository version with `[local]` and create a database once. From a checkout, run the following commands.
+Queues use the local model by default. Install PyFrame 0.6.0 or later with the `[local]` extra and create a database once.
 
 ```bash
-python -m pip install -e ".[local]"
+python -m pip install --upgrade "pyframe-gif-video-image-moderation[local]"
 pyframe queue --db jobs.sqlite init
 pyframe queue --db jobs.sqlite add clip.mp4 animation.gif
 pyframe queue --db jobs.sqlite run
