@@ -20,7 +20,7 @@ result = Pipe("clip.gif", backend="local").run()
 
 result.to_json()   # JSON string
 result.to_dict()   # plain dict
-result.is_nsfw     # bool  -> the authoritative pass/fail
+result.is_nsfw     # True only for the NSFW verdict
 result.verdict     # Severity -> prints as "clean" / "uncertain" / "nsfw" / "error"
 result.max_score   # float 0..1
 result.flagged_frames  # list of per-frame results where is_nsfw is True
@@ -65,26 +65,26 @@ A clean image scanned with the local backend:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `source` | string | The input path exactly as passed in. |
+| `source` | string | Input path, absolute path for queued jobs, or label for byte input. |
 | `media_kind` | string | `"image"` or `"animation"` (GIF/video). |
 | `verdict` | string | Overall category: `clean`, `uncertain`, `nsfw`, or `error`. See [Verdict values](#verdict-values). |
-| `is_nsfw` | bool | The authoritative pass/fail: `true` if and only if `verdict` is `nsfw`. Branch on this. |
+| `is_nsfw` | bool | True only for `nsfw`. Check `verdict` to distinguish `clean`, `uncertain`, and `error`. |
 | `max_score` | float | Highest NSFW score (0..1) across the classified frames, rounded to 4 dp. |
 | `worst_frame` | object \| null | The single highest-scoring frame (a [frame object](#frame-object)), or `null` if nothing was classified. |
 | `frames` | array | The [frame objects](#frame-object) that were classified. In a short-circuited clean cascade these are the soft-screen frames. |
-| `backends_used` | string[] | Which backends produced scores, e.g. `["local"]` or `["local", "aws"]` for a cascade. |
+| `backends_used` | string[] | Backends involved, e.g. `["local"]` or `["local", "openai"]`. |
 | `frames_total` | int | Total frames decoded from the media (1 for an image). |
-| `frames_screened` | int | Frames the cheap soft-screen looked at. `0` in single-pass. |
-| `frames_classified` | int | Frames/grids the precise backend classified. In a cascade this equals the number of precise (e.g. AWS) calls made. |
+| `frames_screened` | int | Local prescreen samples. Zero for stills and single-pass scans. |
+| `frames_classified` | int | Frames or grids submitted for final classification. Retries do not increase this count. |
 | `cost_usd` | float | Estimated total cost based on each backend's per-image price. Local and OpenAI scans contribute `0.0`. |
-| `prescreen_used` | bool | Whether the two-pass cascade was enabled. |
+| `prescreen_used` | bool | Whether prescreening was enabled in the configuration. Still images skip this step even when enabled. |
 | `escalated` | bool \| null | Cascade only: `true` if it escalated to the precise backend, `false` if it short-circuited clean. `null` for single-pass and images. |
 | `windows` | int | Cascade only: how many distinct flagged time-regions the soft-screen found. `0` otherwise. Informational; it does not drive cost. |
 | `elapsed_s` | float \| null | Wall-clock seconds for the scan. |
 
 ## Frame object
 
-Each entry in `frames` (and `worst_frame`) is one classified frame:
+Each entry in `frames` represents a frame or a merged grid. In Python, `result.frames[i].raw` holds the original backend response, including OpenAI's flags and category scores. JSON and saved queue results omit `raw`.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -106,8 +106,7 @@ Each entry in `frames` (and `worst_frame`) is one classified frame:
 
 ## Verdict values
 
-`verdict` is derived from `max_score` and the thresholds. `is_nsfw` is the
-boolean version; `verdict` adds an "uncertain" band:
+PyFrame compares the unrounded maximum score to the thresholds. For OpenAI this is the highest score across all categories applicable to images. A category such as graphic violence can trigger an NSFW verdict.
 
 | Value | Condition |
 |-------|-----------|
@@ -116,12 +115,11 @@ boolean version; `verdict` adds an "uncertain" band:
 | `clean` | `max_score < uncertain_threshold` |
 | `error` | every classified frame failed to score (CLI exit `4`) |
 
-Media that decodes to zero frames is not `clean` — it raises `MediaDecodeError` (CLI
-exit `2`), since nothing ever looked at it.
+When only some frames fail in a direct scan, check each frame's `error` field. Successful frames can still produce an overall `clean` verdict. A [queued job](queue.md) requires all selected frames and grids to score successfully before it can complete. An input with zero decoded frames raises `MediaDecodeError` (direct CLI exit `2`).
 
 ## Single-pass vs cascade
 
-The same schema is returned either way; these fields change with the mode:
+For GIFs and videos, `--backend openai --prescreen` uses local scores to decide whether to request review. When a clip escalates, the final backend's grid scores determine the verdict. Still images go directly to the selected backend and have `escalated: null`.
 
 | Field | Single-pass (default) | Cascade (`prescreen=True`) |
 |-------|-----------------------|----------------------------|
@@ -130,27 +128,24 @@ The same schema is returned either way; these fields change with the mode:
 | `escalated` | `null` | `true` (hit precise backend) or `false` (short-circuited clean) |
 | `windows` | `0` | number of flagged regions found |
 | `frames_classified` | up to `max_frames` | up to `max_escalations` (merged grids) |
-| `backends_used` | the one backend | `["local"]` if clean, `["local", "aws"]` if escalated |
-| `cost_usd` | per-frame precise cost | `0` if short-circuited, else up to `max_escalations` precise calls |
+| `backends_used` | the selected backend | `["local"]` if review was skipped, otherwise e.g. `["local", "openai"]` or `["local", "aws"]` |
+| `cost_usd` | estimated charge for classified frames or grids | `0` for local and OpenAI, `0.001` per AWS grid |
 
 ## CLI exit codes
 
-When run as `pyframe ... ` (without `--json` you still get these), the process
-exit code encodes the outcome so it slots into shell gates:
+For direct scans, the CLI returns the highest exit code across all inputs. The same rules apply with `--json`.
 
 | Code | Meaning |
 |------|---------|
-| `0` | clean |
+| `0` | clean or uncertain under the default `--fail-on nsfw` policy |
 | `1` | NSFW (subject to `--fail-on`) |
 | `2` | bad input or configuration (unsupported type, decode error, missing file, unknown `--backend`, out-of-range option, missing `OPENAI_API_KEY`) |
 | `3` | backend not installed (missing optional extra) |
 | `4` | could not classify: every frame failed to score (`verdict` is `error`) |
 
-Code `4` exists so a broken backend can't be mistaken for a clean file. If credentials
-expire or the model fails to load, nothing was ever cleared, so `pyframe upload.gif || reject`
-must reject rather than accept. The reason is printed to stderr. `--fail-on never` still
-exits `0` in every case, including this one — it's the explicit "don't gate me, I only
-want the JSON" escape hatch.
+Use `--fail-on uncertain` to return `1` for either uncertain or NSFW. With `--fail-on never`, verdicts including `error` return `0`. Input and setup errors still return `2` or `3`.
+
+For `pyframe queue`, inspect `status JOB_ID` for each file's state and result. The worker exit code describes the run. [Queue recovery and exit behavior](queue.md#resume-or-retry)
 
 ```bash
 pyframe upload.gif --backend local || echo "rejected"

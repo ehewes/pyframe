@@ -1,19 +1,17 @@
 # PyFrame documentation
 
-Reference documentation for PyFrame. This folder grows over time; add new pages
-here and link them from the list below.
-
-> **Documentation home:** [eden.report/docs](https://www.eden.report/docs) hosts the fullest version of these docs, including a short annotated live diagram of the pipeline. The pages in this folder are the in-repo reference mirror.
+Start with a [local scan](../README.md#quickstart). For GIFs and videos, the recommended next step is local screening followed by OpenAI review. The [backend guide](../README.md#choose-a-backend) also covers direct OpenAI scans and AWS Rekognition.
 
 ## Contents
 
-- [Output reference](output.md) - every field in the JSON / `ScanResult`, explained.
+- [Moderation queue](queue.md) - process a backlog, set limits, and recover interrupted jobs.
+- [Output reference](output.md) - interpret scan results, per-frame errors, and exit codes.
 - [Performance](performance.md) - measured throughput, per-stage timing, capacity sizing, and a results log.
 
 ## See also
 
 - [eden.report/docs](https://www.eden.report/docs) - the documentation website: expanded guides and an annotated live pipeline diagram.
-- Project [README](../README.md) - install, quickstart, CLI, and the pipeline diagram.
+- Project [README](../README.md) - install, quickstart, CLI, and the [pipeline diagram](../README.md#pipeline).
 
 ## References
 

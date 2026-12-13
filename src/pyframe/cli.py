@@ -45,7 +45,9 @@ def _print_human(result: ScanResult) -> None:
 
 def _add_scan_options(parser: argparse.ArgumentParser, default_backend: str) -> None:
     backends = "local, aws, openai, or local:<model-id>"
-    parser.add_argument("--backend", default=default_backend, help=f"auto, {backends}" if default_backend == "auto" else backends)
+    if default_backend == "auto":
+        backends = f"auto (prefers local, then AWS), {backends}"
+    parser.add_argument("--backend", default=default_backend, help=f"{backends} (default: {default_backend})")
     parser.add_argument("--model", default=None, help="HuggingFace model id (local backend)")
     parser.add_argument("--region", default="us-east-1", help="AWS region (aws backend)")
     parser.add_argument("--max-frames", type=int, default=10)
@@ -53,12 +55,15 @@ def _add_scan_options(parser: argparse.ArgumentParser, default_backend: str) -> 
     parser.add_argument("--sampler", choices=("motion", "dense"), default="motion")
     parser.add_argument("--use-merged", action="store_true", help="merge frames into a grid before classifying")
     parser.add_argument("--frames-per-batch", type=int, default=2)
-    parser.add_argument("--prescreen", action="store_true", help="enable the two-stage cascade")
-    parser.add_argument("--escalate-threshold", type=float, default=0.15, help="cascade gate (low = recall-safe)")
     parser.add_argument(
-        "--max-escalations", type=int, default=2, help="max calls to the second-stage backend per file (>= 1)"
+        "--prescreen", action="store_true",
+        help="screen GIFs and videos locally first. Stills go directly to the selected backend",
     )
-    parser.add_argument("--screen-fps", type=float, default=2.0, help="soft-screen sample rate")
+    parser.add_argument("--escalate-threshold", type=float, default=0.15, help="local score triggering review (default: 0.15)")
+    parser.add_argument(
+        "--max-escalations", type=int, default=2, help="maximum grids per prescreened clip (default: 2)"
+    )
+    parser.add_argument("--screen-fps", type=float, default=2.0, help="target samples per second (default: 2)")
 
 
 def _scan_options(args: argparse.Namespace) -> dict:
@@ -74,7 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pyframe",
         description="Moderate GIFs, videos, and images for NSFW content.",
-        epilog="Use 'pyframe queue --help' for the persistent moderation queue.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Local scan: pyframe clip.gif --backend local\n"
+            "Local screen with OpenAI review: pyframe clip.gif --backend openai --prescreen\n"
+            "For rate limits and persistent jobs, see 'pyframe queue --help'."
+        ),
     )
     parser.add_argument("paths", nargs="+", help="file(s) to moderate")
     parser.add_argument("--version", action="version", version=f"pyframe {__version__}")
@@ -92,13 +102,23 @@ def _queue_main(argv: list[str]) -> int:
 
     from .queue import ModerationQueue
 
-    parser = argparse.ArgumentParser(prog="pyframe queue", description="Process file paths from a SQLite queue.")
+    parser = argparse.ArgumentParser(
+        prog="pyframe queue",
+        description="Process file paths from a SQLite queue.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Local queue (default):\n"
+            "  pyframe queue --db jobs.sqlite init\n"
+            "Local screening with OpenAI review (250 attempts/min, 5,000 per rolling 24h):\n"
+            "  pyframe queue --db review.sqlite init --backend openai --prescreen"
+        ),
+    )
     parser.add_argument("--db", required=True, help="path to the queue database")
     actions = parser.add_subparsers(dest="action", required=True)
     init = actions.add_parser("init", help="create a queue with fixed scan options")
     _add_scan_options(init, "local")
-    init.add_argument("--per-minute", type=int, help="attempts per minute (0 disables the limit)")
-    init.add_argument("--per-day", type=int, help="attempts per rolling 24 hours (0 disables the limit)")
+    init.add_argument("--per-minute", type=int, help="attempts per minute (OpenAI: 250, local/AWS: 0 for unlimited)")
+    init.add_argument("--per-day", type=int, help="attempts per rolling 24 hours (OpenAI: 5000, local/AWS: 0 for unlimited)")
     add = actions.add_parser("add", help="enqueue files and print their job IDs")
     add.add_argument("paths", nargs="*")
     add.add_argument("--paths-from", type=Path, help="manifest containing one path per line")
