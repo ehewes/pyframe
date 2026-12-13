@@ -6,6 +6,7 @@ from .errors import (
     BackendUnavailableError,
     MediaDecodeError,
     PyFrameError,
+    QueuePausedError,
     UnsupportedMediaError,
 )
 from .image_utils import merge_images_to_grid, merge_to_grid
@@ -41,6 +42,7 @@ __all__ = [
     "scan",
     "scan_bytes",
     "Scanner",
+    "ModerationQueue",
     "Config",
     "PrescreenConfig",
     "ScanResult",
@@ -67,11 +69,16 @@ __all__ = [
     "UnsupportedMediaError",
     "MediaDecodeError",
     "BackendUnavailableError",
+    "QueuePausedError",
     "__version__",
 ]
 
 
 def __getattr__(name):
+    if name == "ModerationQueue":
+        from .queue import ModerationQueue
+
+        return ModerationQueue
     if name == "LocalBackend":
         from .backends.local import LocalBackend
 

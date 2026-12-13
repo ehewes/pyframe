@@ -7,13 +7,16 @@ with a positive control that fails if the tracker ever stops working, because a 
 test that silently measures nothing is worse than no test.
 """
 
+import sys
 import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from PIL import Image
 
 from pyframe import media as media_mod
+from pyframe import ModerationQueue
 from pyframe.backends.base import Backend
 from pyframe.config import Config, PrescreenConfig
 from pyframe.scanner import Scanner
@@ -143,3 +146,32 @@ def test_scan_bytes_is_bounded_too(monkeypatch, long_gif):
     assert result.frames_total == N_FRAMES
     assert tracker.total == 10
     assert tracker.peak <= 12
+
+
+@pytest.mark.parametrize(("merged", "prescreen", "expected_calls", "peak"), [
+    (False, False, 120, 2),
+    (True, False, 40, 4),
+    (False, True, 20, 4),
+])
+def test_queue_streams_selected_frames_and_escalations(
+    monkeypatch, tmp_path, long_gif, merged, prescreen, expected_calls, peak,
+):
+    tracker = FrameTracker(monkeypatch)
+    model_loads = []
+
+    def pipeline(task, *, model):
+        model_loads.append(model)
+        return lambda image: [{"label": "nsfw", "score": 0.99}]
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(pipeline=pipeline))
+    queue = ModerationQueue.create(
+        tmp_path / "jobs.sqlite", backend="local", model="test-model", max_frames=120,
+        use_merged=merged, frames_per_batch=3, prescreen=prescreen, screen_fps=20, max_escalations=20,
+    )
+    job = queue.add(long_gif)
+    assert queue.run() == 1
+    result = queue.status(job)["result"]
+    assert result["frames_total"] == N_FRAMES
+    assert result["frames_classified"] == expected_calls
+    assert tracker.peak <= peak
+    assert model_loads == ["test-model"]
