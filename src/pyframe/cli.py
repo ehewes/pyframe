@@ -7,6 +7,7 @@ from .errors import (
     BackendUnavailableError,
     MediaDecodeError,
     PyFrameError,
+    QueuePausedError,
     UnsupportedMediaError,
 )
 from .results import ScanResult, Severity
@@ -42,16 +43,9 @@ def _print_human(result: ScanResult) -> None:
         print(f"    cost: ${result.cost_usd:.4f}  ({', '.join(result.backends_used)})")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    from . import __version__
-
-    parser = argparse.ArgumentParser(
-        prog="pyframe",
-        description="Moderate GIFs, videos, and images for NSFW content.",
-    )
-    parser.add_argument("paths", nargs="+", help="file(s) to moderate")
-    parser.add_argument("--version", action="version", version=f"pyframe {__version__}")
-    parser.add_argument("--backend", default="auto", help="auto, local, aws, or local:<model-id>")
+def _add_scan_options(parser: argparse.ArgumentParser, default_backend: str) -> None:
+    backends = "local, aws, openai, or local:<model-id>"
+    parser.add_argument("--backend", default=default_backend, help=f"auto, {backends}" if default_backend == "auto" else backends)
     parser.add_argument("--model", default=None, help="HuggingFace model id (local backend)")
     parser.add_argument("--region", default="us-east-1", help="AWS region (aws backend)")
     parser.add_argument("--max-frames", type=int, default=10)
@@ -61,35 +55,108 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frames-per-batch", type=int, default=2)
     parser.add_argument("--prescreen", action="store_true", help="enable the two-stage cascade")
     parser.add_argument("--escalate-threshold", type=float, default=0.15, help="cascade gate (low = recall-safe)")
-    parser.add_argument("--max-escalations", type=int, default=2, help="max precise (AWS) calls per file (>= 1)")
+    parser.add_argument(
+        "--max-escalations", type=int, default=2, help="max calls to the second-stage backend per file (>= 1)"
+    )
     parser.add_argument("--screen-fps", type=float, default=2.0, help="soft-screen sample rate")
+
+
+def _scan_options(args: argparse.Namespace) -> dict:
+    return {name: getattr(args, name) for name in (
+        "backend", "model", "region", "max_frames", "min_confidence", "sampler", "use_merged",
+        "frames_per_batch", "prescreen", "escalate_threshold", "max_escalations", "screen_fps",
+    )}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="pyframe",
+        description="Moderate GIFs, videos, and images for NSFW content.",
+        epilog="Use 'pyframe queue --help' for the persistent moderation queue.",
+    )
+    parser.add_argument("paths", nargs="+", help="file(s) to moderate")
+    parser.add_argument("--version", action="version", version=f"pyframe {__version__}")
+    _add_scan_options(parser, "auto")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--fail-on", choices=("nsfw", "uncertain", "never"), default="nsfw")
     return parser
 
 
+def _queue_main(argv: list[str]) -> int:
+    import json
+    import sqlite3
+    from itertools import chain
+    from pathlib import Path
+
+    from .queue import ModerationQueue
+
+    parser = argparse.ArgumentParser(prog="pyframe queue", description="Process file paths from a SQLite queue.")
+    parser.add_argument("--db", required=True, help="path to the queue database")
+    actions = parser.add_subparsers(dest="action", required=True)
+    init = actions.add_parser("init", help="create a queue with fixed scan options")
+    _add_scan_options(init, "local")
+    init.add_argument("--per-minute", type=int, help="attempts per minute (0 disables the limit)")
+    init.add_argument("--per-day", type=int, help="attempts per rolling 24 hours (0 disables the limit)")
+    add = actions.add_parser("add", help="enqueue files and print their job IDs")
+    add.add_argument("paths", nargs="*")
+    add.add_argument("--paths-from", type=Path, help="manifest containing one path per line")
+    run = actions.add_parser("run", help="process jobs in order")
+    run.add_argument("--watch", action="store_true", help="keep waiting for new submissions after the queue empties")
+    status = actions.add_parser("status", help="print queue status or an individual job as JSON")
+    status.add_argument("job_id", type=int, nargs="?")
+    retry = actions.add_parser("retry", help="resubmit a failed job and print its new ID")
+    retry.add_argument("job_id", type=int)
+    args = parser.parse_args(argv)
+
+    try:
+        if args.action == "init":
+            queue = ModerationQueue.create(
+                args.db, per_minute=args.per_minute, per_day=args.per_day, **_scan_options(args),
+            )
+            print(f"Created queue at {queue.path}")
+            return 0
+
+        queue = ModerationQueue(args.db)
+        if args.action == "add":
+            if args.paths_from is not None:
+                with args.paths_from.open(encoding="utf-8") as manifest:
+                    paths = (line.rstrip("\r\n") for line in manifest)
+                    for job_id in queue.add_many(chain(args.paths, filter(None, paths))):
+                        print(job_id)
+            elif args.paths:
+                for job_id in queue.add_many(args.paths):
+                    print(job_id)
+            else:
+                add.error("provide file paths or --paths-from")
+        elif args.action == "run":
+            print(f"Processed {queue.run(watch=args.watch)} job(s).")
+        elif args.action == "status":
+            print(json.dumps(queue.status(args.job_id), indent=2))
+        elif args.action == "retry":
+            print(queue.retry(args.job_id))
+    except QueuePausedError as exc:
+        print(str(exc), file=sys.stderr)
+        return 4
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
 def main() -> int:
-    from .config import Config, PrescreenConfig
+    if sys.argv[1:2] == ["queue"]:
+        return _queue_main(sys.argv[2:])
+
+    from .pipe import Pipe
     from .scanner import Scanner
 
     args = build_parser().parse_args()
 
-    config = Config(
-        backend=args.backend,
-        model=args.model,
-        region=args.region,
-        max_frames=args.max_frames,
-        min_confidence=args.min_confidence,
-        sampler=args.sampler,
-        use_merged=args.use_merged,
-        frames_per_batch=args.frames_per_batch,
-        prescreen=PrescreenConfig(
-            enabled=args.prescreen,
-            screen_fps=args.screen_fps,
-            escalate_threshold=args.escalate_threshold,
-            max_escalations=args.max_escalations,
-        ),
-    )
+    config = Pipe(None, **_scan_options(args)).config
 
     # Build the backend (and load the model) once, then reuse it for every file,
     # instead of reloading the model per path.

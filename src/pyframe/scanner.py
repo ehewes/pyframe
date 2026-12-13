@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack, closing
+from itertools import islice
 
 from .backends import Backend, load_backend
 from .config import Config
@@ -24,10 +26,14 @@ from .sampling import (
 
 
 class Scanner:
-    def __init__(self, precise: Backend, *, screen: Backend | None = None, config: Config | None = None):
+    def __init__(
+        self, precise: Backend, *, screen: Backend | None = None, config: Config | None = None,
+        _stream_frames: bool = False,
+    ):
         self.precise = precise
         self.screen = screen
         self.config = config or Config()
+        self._stream_frames = _stream_frames
         self.min_confidence = (
             self.config.min_confidence
             if self.config.min_confidence is not None
@@ -35,7 +41,7 @@ class Scanner:
         )
 
     @classmethod
-    def from_config(cls, config: Config) -> "Scanner":
+    def from_config(cls, config: Config, *, _attempt=None) -> "Scanner":
         # Validate before load_backend: constructing a backend pulls ~0.5 GB of weights,
         # which is a lot of work to do before rejecting the config.
         #
@@ -52,11 +58,20 @@ class Scanner:
         if config.max_frames < 1:
             raise ValueError(f"max_frames must be >= 1, got {config.max_frames}")
 
-        precise = load_backend(config.backend, model=config.model, region=config.region)
+        # Worker-owned clients carry SQLite state and must stay out of the shared cache.
+        options = {"cache": False, "_queued": True} if _attempt is not None else {}
+        precise = load_backend(config.backend, model=config.model, region=config.region, **options)
         screen = None
         if config.prescreen.enabled:
-            screen = load_backend(config.screen_backend, model=config.screen_model)
-        return cls(precise, screen=screen, config=config)
+            if _attempt is not None and config.backend == "local":
+                screen = precise
+            else:
+                screen = load_backend(config.screen_backend, model=config.screen_model, **options)
+        if _attempt is not None:
+            precise._attempt = _attempt
+            if screen is not None:
+                screen._attempt = _attempt
+        return cls(precise, screen=screen, config=config, _stream_frames=_attempt is not None)
 
     def scan(self, source) -> ScanResult:
         start = time.perf_counter()
@@ -65,10 +80,12 @@ class Scanner:
         # only for the frames sampling actually selects.
         metas = list(iter_frame_meta(source))
 
-        def fetch(selected):
-            return iter_frames_at(source, selected)
+        # Release video handles even when a streamed scan pauses partway through.
+        with ExitStack() as decoders:
+            def fetch(selected):
+                return decoders.enter_context(closing(iter_frames_at(source, selected)))
 
-        return self._scan_frames(str(source), kind, metas, fetch, start)
+            return self._scan_frames(str(source), kind, metas, fetch, start)
 
     def scan_bytes(self, data, *, label: str = "<bytes>") -> ScanResult:
         """Scan a GIF/image decoded from memory, no disk touched."""
@@ -104,9 +121,7 @@ class Scanner:
         else:
             selected = self._motion_select_with_floor(metas)
 
-        # The only materialisation on this path, and every branch above caps `selected`
-        # at max_frames.
-        frames = list(fetch(selected))
+        frames = fetch(selected) if self._stream_frames else list(fetch(selected))
         if cfg.use_merged:
             verdicts = self._classify_merged(frames)
         else:
@@ -173,7 +188,8 @@ class Scanner:
 
         # Send the top suspicious frames to the precise backend as merged grids. A third
         # decode, and only when something flagged: clean media stops after two.
-        precise = self._classify_merged(list(fetch(selected)))
+        frames = fetch(selected) if self._stream_frames else list(fetch(selected))
+        precise = self._classify_merged(frames)
 
         windows = group_flagged_into_windows(flagged, len(metas), pc.group_gap, pc.window_pad)
         return self._aggregate(
@@ -200,20 +216,19 @@ class Scanner:
         return sorted(selected, key=lambda f: f.index)
 
     def _classify_merged(self, frames) -> list[Verdict]:
-        cfg = self.config
-        per_batch = max(1, cfg.frames_per_batch)
+        per_batch = max(1, self.config.frames_per_batch)
         verdicts: list[Verdict] = []
-        for i in range(0, len(frames), per_batch):
-            batch = frames[i : i + per_batch]
-            grid = merge_to_grid([f.to_pil() for f in batch])
+        frames = iter(frames)
+        while batch := list(islice(frames, per_batch)):
             verdicts.append(
                 self.precise.classify_image(
-                    grid,
+                    merge_to_grid([f.to_pil() for f in batch]),
                     min_confidence=self.min_confidence,
-                    index=i // per_batch,
+                    index=len(verdicts),
                     timestamp=batch[0].timestamp,
                 )
             )
+            batch.clear()
         return verdicts
 
     def _aggregate(

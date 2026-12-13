@@ -27,7 +27,7 @@ class LocalBackend(Backend):
         self.nsfw_labels = {label.lower() for label in (nsfw_labels or NSFW_LABELS)}
 
     def _score(self, image):
-        results = self._classifier(image)
+        results = self._invoke(self._classifier, image)
         labels = [Label(name=r["label"], confidence=float(r["score"])) for r in results]
 
         nsfw = 0.0
